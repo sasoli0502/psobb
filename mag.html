@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<link rel="icon" href="data:,">
+<title>PSOBB 早見表</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100dvh; display: grid; place-items: center; padding: 24px 16px;
+    background: #0b1230; color: #e8eeff;
+    font-family: "Hiragino Sans", "Yu Gothic", sans-serif; font-size: 16px; line-height: 1.8;
+  }
+  .gate { width: 100%; max-width: 340px; display: flex; flex-direction: column; gap: 14px; }
+  .gate p, .gate h1 { margin: 0; }
+  .gate .stub { align-self: flex-start; background: #2f6bff; color: #fff; font-size: 13px; font-weight: 700; padding: 2px 12px; border-radius: 3px; }
+  .gate h1 { font-size: 26px; line-height: 1.4; }
+  .gate .waiting { color: #9fb0d8; font-size: 14px; }
+  .gate input[type="password"] { width: 100%; font: inherit; padding: 12px 14px; color: #e8eeff; background: #141d45; border: 1px solid #34407a; border-radius: 3px; }
+  .gate .remember { display: flex; align-items: center; gap: 8px; font-size: 14px; color: #9fb0d8; }
+  .gate button { font: inherit; font-weight: 700; padding: 12px 14px; min-height: 48px; cursor: pointer; background: #2f6bff; color: #fff; border: 0; border-radius: 3px; }
+  .gate button:disabled { opacity: 0.6; cursor: default; }
+  .gate .trouble { color: #ff8a8a; font-size: 14px; }
+  .gate small { color: #9fb0d8; }
+</style>
+</head>
+<body>
+<main class="gate" id="gate"><p class="waiting">ひらいています…</p></main>
+<script>
+// PSOBB の早見表のページを、この端末の中で合言葉から元に戻して表示する入れ物。
+// 同じ中身のファイルが、ページの名前（index.html・mag-build.html など）ごとに置いてあり、自分の名前のページを戻す。
+// 外に置いてあるのは暗号文（.enc）だけ。作るのは psobb/tools/publish_pages.py（gzip で縮め、AES-GCM で暗号化。先頭 12 バイトが IV）。
+// 鍵はきのうノート・発表会と同じもの・同じ置き場に覚える（同じ住所の下なので、どれかで合言葉を入れれば全部ひらく）。
+const STORE_KEY = "kinou_note_key";
+const SHIM_MARK = "<!--enc-shim-->";
+const gate = document.getElementById("gate");
+
+function bytesFromBase64(text) { return Uint8Array.from(atob(text), (character) => character.charCodeAt(0)); }
+function base64FromBytes(bytes) { return btoa(String.fromCharCode(...bytes)); }
+function escapeHtml(text) {
+  const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  return String(text).replace(/[&<>"']/g, (character) => entities[character]);
+}
+
+async function fetchBuffer(path) {
+  const response = await fetch(path, { cache: "no-cache" });
+  if (!response.ok) throw new Error(`${path} を読めません（${response.status}）`);
+  return response.arrayBuffer();
+}
+
+async function deriveKeyBytes(password, lock) {
+  const material = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: bytesFromBase64(lock.salt), iterations: lock.iterations }, material, 256);
+  return new Uint8Array(bits);
+}
+
+async function decryptText(keyBytes, buffer) {
+  const key = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["decrypt"]);
+  const bytes = new Uint8Array(buffer);
+  const zipped = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes.slice(0, 12) }, key, bytes.slice(12));
+  const stream = new Blob([zipped]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Response(stream).text();
+}
+
+// 鍵が合えばページの HTML を返す。合わなければ null（暗号文は、鍵が違うと戻すときに必ず失敗する）。
+async function openPage(keyBytes, pageBuffer) {
+  try {
+    return await decryptText(keyBytes, pageBuffer);
+  } catch (error) {
+    return null;
+  }
+}
+
+function readStoredKey(storage, lock) {
+  try {
+    const saved = JSON.parse(storage.getItem(STORE_KEY) || "null");
+    return saved && saved.salt === lock.salt ? bytesFromBase64(saved.key) : null;
+  } catch (error) {
+    return null;  // 保存の場所が使えない端末（プライベートの窓など）では、覚えていない扱いにする
+  }
+}
+
+function storeKey(storage, lock, keyBytes) {
+  try {
+    storage.setItem(STORE_KEY, JSON.stringify({ salt: lock.salt, key: base64FromBytes(keyBytes) }));
+  } catch (error) {
+    console.warn("この端末に鍵を保存できませんでした", error);
+  }
+}
+
+function askPassword(lock, pageBuffer) {
+  gate.innerHTML = `
+    <span class="stub">PSOBB 早見表</span>
+    <h1>合言葉でひらく</h1>
+    <form id="gate-form" class="gate">
+      <input type="password" id="gate-password" autocomplete="current-password" aria-label="合言葉" placeholder="合言葉">
+      <label class="remember"><input type="checkbox" id="gate-remember" checked>この端末に覚えておく</label>
+      <button type="submit" id="gate-button">ひらく</button>
+      <p class="trouble" id="gate-error" hidden>合言葉がちがいます</p>
+    </form>`;
+  return new Promise((resolve) => {
+    document.getElementById("gate-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const button = document.getElementById("gate-button");
+      const errorLine = document.getElementById("gate-error");
+      button.disabled = true; button.textContent = "たしかめ中…"; errorLine.hidden = true;
+      const keyBytes = await deriveKeyBytes(document.getElementById("gate-password").value, lock);
+      const pageHtml = await openPage(keyBytes, pageBuffer);
+      if (pageHtml === null) {
+        errorLine.hidden = false; button.disabled = false; button.textContent = "ひらく";
+        return;
+      }
+      storeKey(sessionStorage, lock, keyBytes);
+      if (document.getElementById("gate-remember").checked) storeKey(localStorage, lock, keyBytes);
+      resolve({ keyBytes, pageHtml });
+    });
+  });
+}
+
+async function unlock(lock, pageBuffer) {
+  const savedKey = readStoredKey(sessionStorage, lock) || readStoredKey(localStorage, lock);
+  const pageHtml = savedKey ? await openPage(savedKey, pageBuffer) : null;
+  return pageHtml !== null ? { keyBytes: savedKey, pageHtml } : askPassword(lock, pageBuffer);
+}
+
+// ここから下の1つは、書き出したページの中で動く（文字にして埋め込むので、外の変数は使わない）。
+// 画像係：住所が「data:,enc/」で始まる画像（img の src と、地図の SVG の image の href）を見つけたら、
+// 暗号文（<住所>.enc）を取ってきて元に戻し、その場で作った住所（blob:）に差し替える。同じ画像は 1 回だけ戻す。
+function decryptAssets(keyBase64) {
+  const MARK = "data:,enc/";
+  const cache = new Map();
+  const keyPromise = crypto.subtle.importKey(
+    "raw", Uint8Array.from(atob(keyBase64), (character) => character.charCodeAt(0)), "AES-GCM", false, ["decrypt"]);
+  async function decryptImage(path) {
+    const response = await fetch(path + ".enc");
+    if (!response.ok) throw new Error(`${path} を読めません（${response.status}）`);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const zipped = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes.slice(0, 12) }, await keyPromise, bytes.slice(12));
+    const plain = await new Response(new Blob([zipped]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+    return URL.createObjectURL(new Blob([plain], { type: path.endsWith(".png") ? "image/png" : "image/webp" }));
+  }
+  function swap(element, attribute) {
+    const value = element.getAttribute(attribute);
+    if (!value || !value.startsWith(MARK)) return;
+    const path = value.slice(MARK.length);
+    if (!cache.has(path)) cache.set(path, decryptImage(path));
+    cache.get(path)
+      .then((url) => { if (element.getAttribute(attribute) === value) element.setAttribute(attribute, url); })
+      .catch((error) => console.warn("画像を元に戻せませんでした", error));
+  }
+  function scan(root) {
+    if (root.matches && root.matches("img")) swap(root, "src");
+    if (root.matches && root.matches("image")) swap(root, "href");
+    root.querySelectorAll("img").forEach((image) => swap(image, "src"));
+    root.querySelectorAll("image").forEach((image) => swap(image, "href"));
+  }
+  new MutationObserver((records) => {
+    for (const record of records) {
+      if (record.type === "attributes") swap(record.target, record.attributeName);
+      else record.addedNodes.forEach((node) => { if (node.nodeType === 1) scan(node); });
+    }
+  }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "href"] });
+  // ページを書き出したあとは、住所の「#…」の所へ自動では飛ばないので、ここで飛ぶ
+  window.addEventListener("load", () => {
+    const target = location.hash && document.getElementById(decodeURIComponent(location.hash.slice(1)));
+    if (target) setTimeout(() => target.scrollIntoView(), 0);
+  });
+}
+
+// 元に戻したページで、この入れ物をまるごと置き換える（ページの中のスクリプトも、そのまま動く）。
+function showPage(pageHtml, keyBytes) {
+  const shim = `<script>(${decryptAssets.toString()})("${base64FromBytes(keyBytes)}");<\/script>`;
+  document.open();
+  document.write(pageHtml.replace(SHIM_MARK, shim));
+  document.close();
+}
+
+async function start() {
+  const lockResponse = await fetch("data/lock.json", { cache: "no-cache" });
+  if (!lockResponse.ok) throw new Error(`data/lock.json を読めません（${lockResponse.status}）`);
+  const lock = await lockResponse.json();
+  const pageName = location.pathname.split("/").pop() || "index.html";
+  const { keyBytes, pageHtml } = await unlock(lock, await fetchBuffer(`pages/${pageName}.enc`));
+  gate.innerHTML = '<p class="waiting">ひらいています…</p>';
+  showPage(pageHtml, keyBytes);
+}
+
+start().catch((error) => {
+  gate.innerHTML = `<p class="trouble">ページを開けませんでした。少し待って、読み込み直してください。</p><small>${escapeHtml(error.message)}</small>`;
+});
+</script>
+</body>
+</html>
